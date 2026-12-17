@@ -2,12 +2,18 @@ import os
 import re
 import uuid
 import httpx
+import json
+import logging
 from datetime import datetime, date, time, timedelta
 from zoneinfo import ZoneInfo
 from fastapi import FastAPI, Request, HTTPException, Query
+from fastapi.responses import PlainTextResponse
 from supabase import create_client, Client
 
 app = FastAPI()
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("whatsapp_webhook")
 
 # Environment Variables (Set these in Railway -> Variables)
 SUPABASE_URL = os.environ["SUPABASE_URL"]
@@ -630,36 +636,128 @@ async def verify_webhook(
     hub_verify_token: str = Query(None, alias="hub.verify_token"),
     hub_challenge: str = Query(None, alias="hub.challenge"),
 ):
+    """Meta webhook verification endpoint."""
     if hub_mode == "subscribe" and hub_verify_token == VERIFY_TOKEN:
-        return int(hub_challenge)
+        logger.info("META WEBHOOK VERIFICATION SUCCESSFUL")
+        # Meta expects the challenge as plain text, not a JSON number.
+        return PlainTextResponse(content=hub_challenge or "", status_code=200)
+
+    logger.warning("META WEBHOOK VERIFICATION FAILED")
     raise HTTPException(status_code=403, detail="Invalid verify token")
 
 
 @app.post("/webhook")
 async def receive_webhook(request: Request):
-    body = await request.json()
-    for entry in body.get("entry", []):
-        for change in entry.get("changes", []):
-            value = change.get("value", {})
-            for msg in value.get("messages", []):
-                msg_id = msg.get("id")
-                # Deduplicate retried Meta webhooks
-                try:
-                    sb.table("processed_webhooks").insert({"wa_message_id": msg_id}).execute()
-                except Exception:
-                    continue
+    """Receive WhatsApp messages and status notifications from Meta."""
+    try:
+        raw_body = await request.body()
+        logger.info("INCOMING META WEBHOOK POST RECEIVED (%s bytes)", len(raw_body))
 
-                wa_user = msg.get("from_user_id") or msg.get("from")
-                sender_phone = msg.get("from", "")
-                mtype = msg.get("type")
+        try:
+            body = json.loads(raw_body)
+        except json.JSONDecodeError:
+            logger.exception("Webhook body was not valid JSON")
+            raise HTTPException(status_code=400, detail="Invalid JSON")
 
-                if mtype == "interactive":
-                    inter = msg["interactive"]
-                    if inter["type"] == "list_reply":
-                        await process_message(wa_user, sender_phone, "choice", inter["list_reply"]["id"])
-                    elif inter["type"] == "button_reply":
-                        await process_message(wa_user, sender_phone, "choice", inter["button_reply"]["id"])
-                elif mtype == "text":
-                    await process_message(wa_user, sender_phone, "text", msg["text"]["body"])
+        if body.get("object") != "whatsapp_business_account":
+            logger.warning("Ignoring unexpected webhook object: %s", body.get("object"))
+            return {"status": "ignored"}
 
-    return {"status": "ok"}
+        for entry in body.get("entry", []):
+            for change in entry.get("changes", []):
+                value = change.get("value", {})
+
+                # Meta also sends delivery/read/failure status events. They are not messages.
+                for status in value.get("statuses", []):
+                    logger.info(
+                        "WHATSAPP STATUS EVENT: id=%s status=%s",
+                        status.get("id"), status.get("status")
+                    )
+
+                for msg in value.get("messages", []):
+                    msg_id = msg.get("id")
+                    wa_user = msg.get("from")
+                    sender_phone = msg.get("from", "")
+                    message_type = msg.get("type")
+
+                    logger.info(
+                        "WHATSAPP MESSAGE RECEIVED: id=%s sender=%s type=%s",
+                        msg_id, wa_user, message_type
+                    )
+
+                    if not wa_user:
+                        logger.warning("Skipping message without sender number: %s", msg_id)
+                        continue
+
+                    # Deduplicate if the processed_webhooks table is configured.
+                    # A duplicate event is skipped; other DB errors are logged but
+                    # do not silently discard the incoming WhatsApp message.
+                    if msg_id:
+                        try:
+                            sb.table("processed_webhooks").insert(
+                                {"wa_message_id": msg_id}
+                            ).execute()
+                        except Exception as dedupe_error:
+                            error_text = str(dedupe_error).lower()
+                            is_duplicate = (
+                                "23505" in error_text
+                                or "duplicate key" in error_text
+                                or "unique constraint" in error_text
+                            )
+                            if is_duplicate:
+                                logger.info("Duplicate webhook ignored: %s", msg_id)
+                                continue
+                            logger.exception(
+                                "Deduplication insert failed for %s; processing message anyway. "
+                                "Check that processed_webhooks exists and has a unique constraint.",
+                                msg_id
+                            )
+
+                    try:
+                        if message_type == "text":
+                            message_text = msg.get("text", {}).get("body", "")
+                            if not message_text:
+                                logger.warning("Empty text message: %s", msg_id)
+                                continue
+                            await process_message(
+                                wa_user, sender_phone, "text", message_text
+                            )
+
+                        elif message_type == "interactive":
+                            interactive = msg.get("interactive", {})
+                            interactive_type = interactive.get("type")
+                            selected_value = None
+
+                            if interactive_type == "list_reply":
+                                selected_value = interactive.get("list_reply", {}).get("id")
+                            elif interactive_type == "button_reply":
+                                selected_value = interactive.get("button_reply", {}).get("id")
+
+                            if selected_value:
+                                await process_message(
+                                    wa_user, sender_phone, "choice", selected_value
+                                )
+                            else:
+                                logger.warning(
+                                    "Unsupported or incomplete interactive message: %s",
+                                    msg_id
+                                )
+
+                        else:
+                            logger.info(
+                                "Unsupported WhatsApp message type: %s (id=%s)",
+                                message_type, msg_id
+                            )
+
+                    except Exception:
+                        logger.exception("MESSAGE PROCESSING FAILED: %s", msg_id)
+                        # Return 500 so Meta can retry transient processing failures.
+                        raise
+
+        return {"status": "ok"}
+
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("UNHANDLED WHATSAPP WEBHOOK ERROR")
+        raise HTTPException(status_code=500, detail="Webhook processing failed")
